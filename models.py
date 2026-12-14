@@ -19,6 +19,8 @@ or after max_iter steps.
 Usage:
     python models.py gradcheck                       # finite-difference check of grad()
     python models.py table1 --run <run folder>       # writes <run>/table1.csv
+    python models.py table2 --run <run folder>       # E2: likelihood ladder -> table2.csv, table2_by_k.csv
+    python models.py table4 --run <run folder>       # E4: Normal vs Laplace prior -> table4.csv
 Needs <run>/questions.csv (features.py). Hidden-state rows are added only if
 <run>/clusters/ exists (loop.py extract step).
 """
@@ -185,7 +187,8 @@ def evaluate(X, y, tr, va, te, shuffle_seed=None):
 
 def show(r):
     keep = ("input", "layer", "likelihood", "sigma2", "phi", "iters", "test_loglik", "test_loglik_se",
-            "test_loglik_y", "test_loglik_y_se", "diff_vs_bern", "diff_se", "test_auroc")
+            "test_loglik_y", "test_loglik_y_se", "diff_vs_bern", "diff_se", "test_auroc",
+            "seed", "prior", "lam", "nonzero", "diff_vs_normal")
     print({c: (round(float(v), 4) if isinstance(v, (float, np.floating)) else v) for c, v in r.items() if c in keep}, flush=True)
 
 
@@ -276,8 +279,16 @@ def count_loss(w, b, rho, X, k, sigma2, lik):
     return (-count_logpmf(k, X @ w + b, rho, lik).sum() + w @ w / (2 * sigma2)) / len(k)
 
 
-def fit_count(X, k, sigma2, lik, rho0):
-    """Gradient descent with backtracking. Starts at w = 0, b = 0 like the baseline."""
+def soft(v, a):
+    """Soft-threshold: pull every entry of v toward 0 by a, and stop at 0."""
+    return v.sign() * (v.abs() - a).clamp(min=0)
+
+
+def fit_count(X, k, sigma2, lik, rho0, lam=0.0):
+    """Gradient descent with backtracking. Starts at w = 0, b = 0 like the baseline.
+    lam > 0 swaps the Normal prior for a Laplace prior: the penalty ||w||^2 / (2 sigma2) becomes
+    lam * ||w||_1 (pass sigma2 = inf). |w| has no gradient at 0, so each step is a gradient step
+    on the likelihood followed by soft(), which sets small weights to exactly 0 (proximal gradient)."""
     X, k = (torch.tensor(a, device=DEV, dtype=torch.float64) for a in (X, k))
     w = torch.zeros(X.shape[1], device=DEV, dtype=torch.float64)
     b, rho = torch.zeros((), device=DEV, dtype=torch.float64), torch.tensor(rho0, device=DEV)
@@ -289,10 +300,24 @@ def fit_count(X, k, sigma2, lik, rho0):
         if sq ** 0.5 < TOL:
             break
         L, step = count_loss(w, b, rho, X, k, sigma2, lik).item(), step * 2
-        while not count_loss(w - step * gw, b - step * gb, rho - step * gr, X, k, sigma2, lik).item() <= L - step * sq / 2:
-            step /= 2                         # 'not <=' also rejects NaN
-        w, b, rho = w - step * gw, b - step * gb, rho - step * gr
+        while True:                           # halve the step until the loss drops enough
+            w2 = soft(w - step * gw, step * lam / N)
+            dw = w2 - w                       # with lam = 0: dw = -step * gw, and the bound below is L - step * sq / 2
+            bound = L - step * sq / 2 if lam == 0 else L + (gw @ dw - step * (gb ** 2 + gr ** 2) / 2 + dw @ dw / (2 * step)).item()
+            if count_loss(w2, b - step * gb, rho - step * gr, X, k, sigma2, lik).item() <= bound:
+                break                         # a NaN loss fails this test, so the step is halved
+            step /= 2
+        w, b, rho = w2, b - step * gb, rho - step * gr
+        if lam > 0 and ((dw @ dw).item() / step ** 2 + gb.item() ** 2 + gr.item() ** 2) ** 0.5 < TOL:
+            break                             # Laplace: stop when the step taken, per unit step size, is tiny
     return w, b, rho, it + 1
+
+
+def lam_grid(X, k):
+    """Laplace strengths as fractions of lam_max = max |X^T g| at the start point.
+    At lam >= lam_max the first step leaves every weight at 0."""
+    g = T * 0.5 - k                           # Binomial g_n at w = 0, b = 0; used only to set the scale
+    return [f * float(np.abs(X.T @ g).max()) for f in (0.3, 0.1, 0.03, 0.01, 0.003, 0.001)]
 
 
 def phi_start(k):
@@ -310,64 +335,92 @@ def count_predict(w, b, rho, X, lik, tau):
     return [t.cpu().numpy() for t in (LP, LP[:, :tau + 1].logsumexp(1), LP[:, tau + 1:].logsumexp(1))]
 
 
-def run_rung(lik, X, k, y, tau, tr, va, te):
-    """Fit one rung for every sigma2, pick sigma2 on validation log lik of y, score test once.
-    Returns a summary dict and the per-question test log lik of y (for paired comparisons)."""
+def run_rung(lik, X, k, y, tau, tr, va, te, prior="normal"):
+    """Fit one rung for every sigma2 (or every lam, for prior='laplace'), pick it on validation
+    log lik of y, score test once. Returns a summary dict and the per-question test log lik of y
+    (for paired comparisons)."""
     best = None
-    for s2 in SIGMA2_GRID:
+    for s2, lam in [(s, 0.0) for s in SIGMA2_GRID] if prior == "normal" else [(float("inf"), l) for l in lam_grid(X[tr], k[tr])]:
         if lik == "bernoulli":                # the baseline, exactly as in table1
             w, b, iters = fit(X[tr], y[tr], s2)
             ll = lambda idx: (loglik_per_question(w, b, X[idx], y[idx]), np.full(len(idx), np.nan), X[idx] @ w + b)
             phi = np.nan
         else:
-            w, b, rho, iters = fit_count(X[tr], k[tr], s2, lik, phi_start(k[tr]))
+            w, b, rho, iters = fit_count(X[tr], k[tr], s2, lik, phi_start(k[tr]), lam)
             def ll(idx):
                 LP, need, notneed = count_predict(w, b, rho, X[idx], lik, tau)
                 return np.where(y[idx] == 1, need, notneed), LP[np.arange(len(idx)), k[idx]], need
             phi = rho.exp().item() if lik == "betabinomial" else np.nan
         v = ll(va)[0].mean()
         if best is None or v > best[0]:
-            best = (v, s2, iters, phi, ll(te))
-    v, s2, iters, phi, (lly, llk, score) = best
+            best = (v, s2, iters, phi, ll(te), lam, int((torch.as_tensor(w) != 0).sum()))
+    v, s2, iters, phi, (lly, llk, score), lam, nonzero = best
     se = lambda a: a.std(ddof=1) / np.sqrt(len(a))
-    return dict(likelihood=lik, sigma2=s2, phi=phi, iters=iters, val_loglik_y=v, test_loglik_y=lly.mean(),
-                test_loglik_y_se=se(lly), test_loglik_k=llk.mean(), test_loglik_k_se=se(llk),
-                test_auroc=auroc(y[te], score)), lly
+    r = dict(likelihood=lik, sigma2=s2, phi=phi, iters=iters, val_loglik_y=v, test_loglik_y=lly.mean(),
+             test_loglik_y_se=se(lly), test_loglik_k=llk.mean(), test_loglik_k_se=se(llk),
+             test_auroc=auroc(y[te], score))
+    if prior == "laplace":
+        r.update(lam=lam, nonzero=nonzero)
+    return r, lly
 
 
-def table2(run, seeds, layers, tau):
+def write_csv(run, name, table):
+    with open(os.path.join(run, name), "w", newline="") as f:
+        wr = csv.DictWriter(f, fieldnames=list(table[-1]), restval="")
+        wr.writeheader()
+        wr.writerows(table)
+    print(f"wrote {len(table)} rows to {os.path.join(run, name)}")
+
+
+def table2(run, seeds, layers, tau, inputs=("s", "h", "s+h"), tag=""):
     """E2: Bernoulli vs Binomial vs beta-binomial on s, h and s+h. Writes table2.csv
     (table2_tau9.csv etc. for other cuts) and table2_by_k.csv. The split is always
     stratified by the main cut TAU, so every tau is scored on the same test questions."""
     rows, k, S = load_questions(run)
     y = (k <= tau).astype(float)
     H = {L: load_hidden(run, rows, L) for L in layers}
-    inputs = [("s", "", S)] + [x for L in layers for x in (("h", L, H[L]), ("s+h", L, np.hstack([S, H[L]])))]
+    all_inputs = [("s", "", S)] + [x for L in layers for x in (("h", L, H[L]), ("s+h", L, np.hstack([S, H[L]])))]
     out, by_k = [], []
     for seed in seeds:
         tr, va, te = stratified_split((k <= TAU).astype(float), seed)
-        tag = dict(seed=seed, tau=tau, run=os.path.basename(os.path.normpath(run)))
-        for name, L, X in inputs:
+        meta = dict(seed=seed, tau=tau, run=os.path.basename(os.path.normpath(run)))
+        for name, L, X in [x for x in all_inputs if x[0] in inputs]:
             X = standardise(X, tr)
             lly = {}
             for lik in ("bernoulli", "binomial", "betabinomial"):
                 r, lly[lik] = run_rung(lik, X, k, y, tau, tr, va, te)
                 d = lly[lik] - lly["bernoulli"]   # paired: same test questions
                 out.append(dict(input=name, layer=L, **r, diff_vs_bern=d.mean(),
-                                diff_se=d.std(ddof=1) / np.sqrt(len(d)), **tag)); show(out[-1])
+                                diff_se=d.std(ddof=1) / np.sqrt(len(d)), **meta)); show(out[-1])
                 for j in range(T + 1):
                     m = k[te] == j
                     if m.sum() > 1:
                         by_k.append(dict(input=name, layer=L, likelihood=lik, k=j, n=int(m.sum()),
                                          test_loglik_y=lly[lik][m].mean(), diff_vs_bern=d[m].mean(),
-                                         diff_se=d[m].std(ddof=1) / np.sqrt(m.sum()), **tag))
-    suffix = "" if tau == TAU else f"_tau{tau}"
-    for name, table in ((f"table2{suffix}.csv", out), (f"table2{suffix}_by_k.csv", by_k)):
-        with open(os.path.join(run, name), "w", newline="") as f:
-            wr = csv.DictWriter(f, fieldnames=list(table[0]))
-            wr.writeheader()
-            wr.writerows(table)
-        print(f"wrote {len(table)} rows to {os.path.join(run, name)}")
+                                         diff_se=d[m].std(ddof=1) / np.sqrt(m.sum()), **meta))
+    suffix = ("" if tau == TAU else f"_tau{tau}") + tag
+    write_csv(run, f"table2{suffix}.csv", out)
+    write_csv(run, f"table2{suffix}_by_k.csv", by_k)
+
+
+def table4(run, seeds, layer, tau):
+    """E4 ablation: beta-binomial on h at one layer, Normal prior vs Laplace prior. Writes table4.csv.
+    diff_vs_normal is paired on the same test questions; nonzero counts weights that are not exactly 0."""
+    rows, k, S = load_questions(run)
+    y = (k <= tau).astype(float)
+    H = load_hidden(run, rows, layer)
+    out = []
+    for seed in seeds:
+        tr, va, te = stratified_split((k <= TAU).astype(float), seed)
+        X = standardise(H, tr)
+        lly = {}
+        for prior in ("normal", "laplace"):
+            r, lly[prior] = run_rung("betabinomial", X, k, y, tau, tr, va, te, prior)
+            d = lly[prior] - lly["normal"]
+            out.append(dict(input="h", layer=layer, prior=prior, lam="", nonzero=X.shape[1]) | r | dict(
+                diff_vs_normal=d.mean(), diff_se=d.std(ddof=1) / np.sqrt(len(d)), seed=seed, tau=tau,
+                run=os.path.basename(os.path.normpath(run)))); show(out[-1])
+    write_csv(run, "table4.csv", out)
 
 
 def gradcheck_counts():
@@ -390,17 +443,23 @@ def gradcheck_counts():
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("command", choices=["gradcheck", "table1", "table2"])
+    ap.add_argument("command", choices=["gradcheck", "table1", "table2", "table4"])
     ap.add_argument("--run")
     ap.add_argument("--seeds", default="0", help="comma-separated split seeds")
     ap.add_argument("--layers", default="9,18,27")
     ap.add_argument("--tau", type=int, default=TAU, help="table2 only: the cut used for y")
     ap.add_argument("--surface_only", action="store_true", help="skip hidden states (fallback)")
+    ap.add_argument("--inputs", default="s,h,s+h", help="table2 only: which input sets to run")
+    ap.add_argument("--max_iter", type=int, default=MAX_ITER, help="step cap for every fit")
+    ap.add_argument("--tag", default="", help="table2 only: added to the output file names")
     a = ap.parse_args()
+    MAX_ITER = a.max_iter
     if a.command == "gradcheck":
         gradcheck()
         gradcheck_counts()
     elif a.command == "table2":
-        table2(a.run, [int(s) for s in a.seeds.split(",")], [int(s) for s in a.layers.split(",")], a.tau)
+        table2(a.run, [int(s) for s in a.seeds.split(",")], [int(s) for s in a.layers.split(",")], a.tau, a.inputs.split(","), a.tag)
+    elif a.command == "table4":
+        table4(a.run, [int(s) for s in a.seeds.split(",")], int(a.layers.split(",")[-1]), a.tau)
     else:
         table1(a.run, [int(s) for s in a.seeds.split(",")], [int(s) for s in a.layers.split(",")], a.surface_only)

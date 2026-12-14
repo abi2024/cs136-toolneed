@@ -1,0 +1,23 @@
+{'input': 's', 'layer': '', 'likelihood': 'bernoulli', 'sigma2': 0.1, 'phi': nan, 'iters': 281, 'test_loglik_y': -0.4409, 'test_loglik_y_se': 0.0184, 'test_auroc': 0.8269, 'diff_vs_bern': 0.0, 'diff_se': 0.0}
+{'input': 's', 'layer': '', 'likelihood': 'binomial', 'sigma2': 100.0, 'phi': nan, 'iters': 382, 'test_loglik_y': -0.6547, 'test_loglik_y_se': 0.0311, 'test_auroc': 0.8199, 'diff_vs_bern': -0.2138, 'diff_se': 0.0256}
+{'input': 's', 'layer': '', 'likelihood': 'betabinomial', 'sigma2': 0.1, 'phi': 1.5436, 'iters': 220, 'test_loglik_y': -0.4414, 'test_loglik_y_se': 0.0183, 'test_auroc': 0.8213, 'diff_vs_bern': -0.0005, 'diff_se': 0.002}
+{'input': 'h', 'layer': 9, 'likelihood': 'bernoulli', 'sigma2': 100.0, 'phi': nan, 'iters': 5000, 'test_loglik_y': -0.3313, 'test_loglik_y_se': 0.0179, 'test_auroc': 0.9176, 'diff_vs_bern': 0.0, 'diff_se': 0.0}
+{'input': 'h', 'layer': 9, 'likelihood': 'binomial', 'sigma2': 1.0, 'phi': nan, 'iters': 5000, 'test_loglik_y': -0.4578, 'test_loglik_y_se': 0.0357, 'test_auroc': 0.9226, 'diff_vs_bern': -0.1264, 'diff_se': 0.0252}
+{'input': 'h', 'layer': 9, 'likelihood': 'betabinomial', 'sigma2': 1.0, 'phi': 2.3262, 'iters': 5000, 'test_loglik_y': -0.3158, 'test_loglik_y_se': 0.0187, 'test_auroc': 0.9251, 'diff_vs_bern': 0.0155, 'diff_se': 0.0062}
+{'input': 's+h', 'layer': 9, 'likelihood': 'bernoulli', 'sigma2': 100.0, 'phi': nan, 'iters': 5000, 'test_loglik_y': -0.3314, 'test_loglik_y_se': 0.0179, 'test_auroc': 0.9176, 'diff_vs_bern': 0.0, 'diff_se': 0.0}
+{'input': 's+h', 'layer': 9, 'likelihood': 'binomial', 'sigma2': 100.0, 'phi': nan, 'iters': 5000, 'test_loglik_y': -0.4579, 'test_loglik_y_se': 0.0357, 'test_auroc': 0.9226, 'diff_vs_bern': -0.1266, 'diff_se': 0.0252}
+{'input': 's+h', 'layer': 9, 'likelihood': 'betabinomial', 'sigma2': 10.0, 'phi': 2.3166, 'iters': 5000, 'test_loglik_y': -0.3158, 'test_loglik_y_se': 0.0187, 'test_auroc': 0.9251, 'diff_vs_bern': 0.0155, 'diff_se': 0.0062}
+{'input': 'h', 'layer': 18, 'likelihood': 'bernoulli', 'sigma2': 100.0, 'phi': nan, 'iters': 5000, 'test_loglik_y': -0.3086, 'test_loglik_y_se': 0.0187, 'test_auroc': 0.9275, 'diff_vs_bern': 0.0, 'diff_se': 0.0}
+{'input': 'h', 'layer': 18, 'likelihood': 'binomial', 'sigma2': 1.0, 'phi': nan, 'iters': 5000, 'test_loglik_y': -0.404, 'test_loglik_y_se': 0.0316, 'test_auroc': 0.928, 'diff_vs_bern': -0.0954, 'diff_se': 0.0209}
+{'input': 'h', 'layer': 18, 'likelihood': 'betabinomial', 'sigma2': 100.0, 'phi': 2.5678, 'iters': 5000, 'test_loglik_y': -0.2959, 'test_loglik_y_se': 0.0182, 'test_auroc': 0.9325, 'diff_vs_bern': 0.0127, 'diff_se': 0.0065}
+{'input': 's+h', 'layer': 18, 'likelihood': 'bernoulli', 'sigma2': 100.0, 'phi': nan, 'iters': 5000, 'test_loglik_y': -0.3088, 'test_loglik_y_se': 0.0187, 'test_auroc': 0.9275, 'diff_vs_bern': 0.0, 'diff_se': 0.0}
+{'input': 's+h', 'layer': 18, 'likelihood': 'binomial', 'sigma2': 10.0, 'phi': nan, 'iters': 5000, 'test_loglik_y': -0.4043, 'test_loglik_y_se': 0.0316, 'test_auroc': 0.928, 'diff_vs_bern': -0.0956, 'diff_se': 0.021}
+{'input': 's+h', 'layer': 18, 'likelihood': 'betabinomial', 'sigma2': 100.0, 'phi': 2.5842, 'iters': 5000, 'test_loglik_y': -0.2959, 'test_loglik_y_se': 0.0182, 'test_auroc': 0.9325, 'diff_vs_bern': 0.0129, 'diff_se': 0.0065}
+{'input': 'h', 'layer': 27, 'likelihood': 'bernoulli', 'sigma2': 100.0, 'phi': nan, 'iters': 5000, 'test_loglik_y': -0.306, 'test_loglik_y_se': 0.0203, 'test_auroc': 0.9305, 'diff_vs_bern': 0.0, 'diff_se': 0.0}
+{'input': 'h', 'layer': 27, 'likelihood': 'binomial', 'sigma2': 1.0, 'phi': nan, 'iters': 5000, 'test_loglik_y': -0.4043, 'test_loglik_y_se': 0.0361, 'test_auroc': 0.9211, 'diff_vs_bern': -0.0983, 'diff_se': 0.0244}
+{'input': 'h', 'layer': 27, 'likelihood': 'betabinomial', 'sigma2': 0.01, 'phi': 2.8858, 'iters': 5000, 'test_loglik_y': -0.297, 'test_loglik_y_se': 0.0191, 'test_auroc': 0.9331, 'diff_vs_bern': 0.009, 'diff_se': 0.0075}
+{'input': 's+h', 'layer': 27, 'likelihood': 'bernoulli', 'sigma2': 100.0, 'phi': nan, 'iters': 5000, 'test_loglik_y': -0.3061, 'test_loglik_y_se': 0.0203, 'test_auroc': 0.9305, 'diff_vs_bern': 0.0, 'diff_se': 0.0}
+{'input': 's+h', 'layer': 27, 'likelihood': 'binomial', 'sigma2': 1.0, 'phi': nan, 'iters': 5000, 'test_loglik_y': -0.404, 'test_loglik_y_se': 0.036, 'test_auroc': 0.9212, 'diff_vs_bern': -0.0979, 'diff_se': 0.0243}
+{'input': 's+h', 'layer': 27, 'likelihood': 'betabinomial', 'sigma2': 0.01, 'phi': 2.8795, 'iters': 5000, 'test_loglik_y': -0.297, 'test_loglik_y_se': 0.0191, 'test_auroc': 0.9331, 'diff_vs_bern': 0.0092, 'diff_se': 0.0075}
+wrote 21 rows to /workspace/runs/run_07c1cc7f/table2_tau9.csv
+wrote 231 rows to /workspace/runs/run_07c1cc7f/table2_tau9_by_k.csv

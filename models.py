@@ -71,6 +71,20 @@ def stratified_split(y, seed):
     return [np.sort(p) for p in parts]
 
 
+def family_splits(rows, y, seed, min_each=50):
+    """Leave one family out: test = one whole question family, the other families are split
+    80/20 into train/validation. Only families with at least min_each questions of each label
+    are held out, so both labels appear in every test set."""
+    fam = np.array([r["family"] for r in rows])
+    out = []
+    for f in sorted(set(fam)):
+        te, rest = np.flatnonzero(fam == f), np.flatnonzero(fam != f)
+        if min(y[te].sum(), (1 - y[te]).sum()) >= min_each:
+            tr, va, more = stratified_split(y[rest], seed)
+            out.append((f, seed, np.sort(rest[np.r_[tr, more]]), rest[va], te))
+    return out
+
+
 def standardise(X, train):
     mu, sd = X[train].mean(0), X[train].std(0)
     sd[sd == 0] = 1.0                         # constant columns stay 0
@@ -188,7 +202,7 @@ def evaluate(X, y, tr, va, te, shuffle_seed=None):
 def show(r):
     keep = ("input", "layer", "likelihood", "sigma2", "phi", "iters", "test_loglik", "test_loglik_se",
             "test_loglik_y", "test_loglik_y_se", "diff_vs_bern", "diff_se", "test_auroc",
-            "seed", "prior", "lam", "nonzero", "diff_vs_normal")
+            "seed", "prior", "lam", "nonzero", "diff_vs_normal", "held_out", "n_test")
     print({c: (round(float(v), 4) if isinstance(v, (float, np.floating)) else v) for c, v in r.items() if c in keep}, flush=True)
 
 
@@ -372,18 +386,22 @@ def write_csv(run, name, table):
     print(f"wrote {len(table)} rows to {os.path.join(run, name)}")
 
 
-def table2(run, seeds, layers, tau, inputs=("s", "h", "s+h"), tag=""):
+def table2(run, seeds, layers, tau, inputs=("s", "h", "s+h"), tag="", family=False):
     """E2: Bernoulli vs Binomial vs beta-binomial on s, h and s+h. Writes table2.csv
     (table2_tau9.csv etc. for other cuts) and table2_by_k.csv. The split is always
-    stratified by the main cut TAU, so every tau is scored on the same test questions."""
+    stratified by the main cut TAU, so every tau is scored on the same test questions.
+    family=True swaps the random split for family_splits (E5)."""
     rows, k, S = load_questions(run)
     y = (k <= tau).astype(float)
     H = {L: load_hidden(run, rows, L) for L in layers}
     all_inputs = [("s", "", S)] + [x for L in layers for x in (("h", L, H[L]), ("s+h", L, np.hstack([S, H[L]])))]
     out, by_k = [], []
-    for seed in seeds:
-        tr, va, te = stratified_split((k <= TAU).astype(float), seed)
+    y_main = (k <= TAU).astype(float)
+    splits = family_splits(rows, y_main, seeds[0]) if family else [("", s, *stratified_split(y_main, s)) for s in seeds]
+    for held_out, seed, tr, va, te in splits:
         meta = dict(seed=seed, tau=tau, run=os.path.basename(os.path.normpath(run)))
+        if family:
+            meta.update(held_out=held_out, n_test=len(te))
         for name, L, X in [x for x in all_inputs if x[0] in inputs]:
             X = standardise(X, tr)
             lly = {}
@@ -451,6 +469,7 @@ if __name__ == "__main__":
     ap.add_argument("--surface_only", action="store_true", help="skip hidden states (fallback)")
     ap.add_argument("--inputs", default="s,h,s+h", help="table2 only: which input sets to run")
     ap.add_argument("--max_iter", type=int, default=MAX_ITER, help="step cap for every fit")
+    ap.add_argument("--family", action="store_true", help="table2 only: leave-one-family-out split (E5)")
     ap.add_argument("--tag", default="", help="table2 only: added to the output file names")
     a = ap.parse_args()
     MAX_ITER = a.max_iter
@@ -458,7 +477,7 @@ if __name__ == "__main__":
         gradcheck()
         gradcheck_counts()
     elif a.command == "table2":
-        table2(a.run, [int(s) for s in a.seeds.split(",")], [int(s) for s in a.layers.split(",")], a.tau, a.inputs.split(","), a.tag)
+        table2(a.run, [int(s) for s in a.seeds.split(",")], [int(s) for s in a.layers.split(",")], a.tau, a.inputs.split(","), a.tag, a.family)
     elif a.command == "table4":
         table4(a.run, [int(s) for s in a.seeds.split(",")], int(a.layers.split(",")[-1]), a.tau)
     else:

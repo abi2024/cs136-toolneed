@@ -202,7 +202,7 @@ def evaluate(X, y, tr, va, te, shuffle_seed=None):
 def show(r):
     keep = ("input", "layer", "likelihood", "sigma2", "phi", "iters", "test_loglik", "test_loglik_se",
             "test_loglik_y", "test_loglik_y_se", "diff_vs_bern", "diff_se", "test_auroc",
-            "seed", "prior", "lam", "nonzero", "diff_vs_normal", "held_out", "n_test")
+            "seed", "prior", "lam", "nonzero", "diff_vs_normal", "held_out", "n_test", "n_train", "max_grad")
     print({c: (round(float(v), 4) if isinstance(v, (float, np.floating)) else v) for c, v in r.items() if c in keep}, flush=True)
 
 
@@ -246,6 +246,7 @@ def gradcheck():
 
 # ---------- upgrade: model the count k instead of the label y (E2) ----------
 # AI-WRITTEN (Claude, Dec 14 2026), at Abi's request. Disclose.
+# Also AI-written, same day: fit_lbfgs (E6 solver), the hall input and --n_train.
 #
 # mu_n = sigmoid(w.x_n + b) is the chance one of the T = 10 tool-free tries is right.
 #   Binomial:       k_n ~ Binom(T, mu_n)
@@ -327,6 +328,40 @@ def fit_count(X, k, sigma2, lik, rho0, lam=0.0):
     return w, b, rho, it + 1
 
 
+SOLVER = "gd"                                 # "lbfgs" = the E6 refit, set by --solver
+
+
+def fit_lbfgs(X, t, sigma2, lik, rho0):
+    """E6: the same objective as fit() / fit_count(), minimised by L-BFGS, for all three rungs.
+    L-BFGS builds a curvature estimate from the last 20 gradients, so it needs far fewer steps
+    than plain gradient descent. Package code: torch.optim.LBFGS with torch autograd gradients
+    (gradcheck shows autograd and the hand gradients agree). t is y for 'bernoulli', k otherwise.
+    Stops when the largest gradient entry is below TOL. Returns w, b, rho, steps, largest gradient entry."""
+    X, t = (torch.tensor(a, device=DEV, dtype=torch.float64) for a in (X, t))
+    p = torch.zeros(X.shape[1] + 2, device=DEV, dtype=torch.float64)   # w, then b, then rho
+    p[-1] = rho0
+    p.requires_grad_()
+
+    def objective():
+        w, z = p[:-2], X @ p[:-2] + p[-2]
+        nll = torch.nn.functional.softplus(z) - t * z if lik == "bernoulli" else -count_logpmf(t, z, p[-1], lik)
+        return (nll.sum() + w @ w / (2 * sigma2)) / len(t)
+
+    opt = torch.optim.LBFGS([p], max_iter=MAX_ITER, tolerance_grad=TOL, tolerance_change=0,
+                            history_size=20, line_search_fn="strong_wolfe")
+
+    def closure():
+        opt.zero_grad()
+        L = objective()
+        L.backward()
+        return L
+
+    opt.step(closure)
+    closure()                                 # gradient at the final point
+    steps, max_grad, p = opt.state[opt._params[0]]["n_iter"], p.grad.abs().max().item(), p.detach()
+    return p[:-2], p[-2], p[-1], steps, max_grad
+
+
 def lam_grid(X, k):
     """Laplace strengths as fractions of lam_max = max |X^T g| at the start point.
     At lam >= lam_max the first step leaves every weight at 0."""
@@ -355,26 +390,35 @@ def run_rung(lik, X, k, y, tau, tr, va, te, prior="normal"):
     (for paired comparisons)."""
     best = None
     for s2, lam in [(s, 0.0) for s in SIGMA2_GRID] if prior == "normal" else [(float("inf"), l) for l in lam_grid(X[tr], k[tr])]:
+        max_grad = np.nan
+        if SOLVER == "lbfgs":
+            w, b, rho, iters, max_grad = fit_lbfgs(X[tr], y[tr] if lik == "bernoulli" else k[tr], s2, lik, phi_start(k[tr]))
         if lik == "bernoulli":                # the baseline, exactly as in table1
-            w, b, iters = fit(X[tr], y[tr], s2)
+            if SOLVER == "gd":
+                w, b, iters = fit(X[tr], y[tr], s2)
+            else:
+                w, b = w.cpu().numpy(), b.item()
             ll = lambda idx: (loglik_per_question(w, b, X[idx], y[idx]), np.full(len(idx), np.nan), X[idx] @ w + b)
             phi = np.nan
         else:
-            w, b, rho, iters = fit_count(X[tr], k[tr], s2, lik, phi_start(k[tr]), lam)
+            if SOLVER == "gd":
+                w, b, rho, iters = fit_count(X[tr], k[tr], s2, lik, phi_start(k[tr]), lam)
             def ll(idx):
                 LP, need, notneed = count_predict(w, b, rho, X[idx], lik, tau)
                 return np.where(y[idx] == 1, need, notneed), LP[np.arange(len(idx)), k[idx]], need
             phi = rho.exp().item() if lik == "betabinomial" else np.nan
         v = ll(va)[0].mean()
         if best is None or v > best[0]:
-            best = (v, s2, iters, phi, ll(te), lam, int((torch.as_tensor(w) != 0).sum()))
-    v, s2, iters, phi, (lly, llk, score), lam, nonzero = best
+            best = (v, s2, iters, phi, ll(te), lam, int((torch.as_tensor(w) != 0).sum()), max_grad)
+    v, s2, iters, phi, (lly, llk, score), lam, nonzero, max_grad = best
     se = lambda a: a.std(ddof=1) / np.sqrt(len(a))
     r = dict(likelihood=lik, sigma2=s2, phi=phi, iters=iters, val_loglik_y=v, test_loglik_y=lly.mean(),
              test_loglik_y_se=se(lly), test_loglik_k=llk.mean(), test_loglik_k_se=se(llk),
              test_auroc=auroc(y[te], score))
     if prior == "laplace":
         r.update(lam=lam, nonzero=nonzero)
+    if SOLVER == "lbfgs":
+        r.update(solver="lbfgs", max_grad=max_grad)
     return r, lly
 
 
@@ -386,15 +430,18 @@ def write_csv(run, name, table):
     print(f"wrote {len(table)} rows to {os.path.join(run, name)}")
 
 
-def table2(run, seeds, layers, tau, inputs=("s", "h", "s+h"), tag="", family=False):
+def table2(run, seeds, layers, tau, inputs=("s", "h", "s+h"), tag="", family=False, n_train=0):
     """E2: Bernoulli vs Binomial vs beta-binomial on s, h and s+h. Writes table2.csv
     (table2_tau9.csv etc. for other cuts) and table2_by_k.csv. The split is always
     stratified by the main cut TAU, so every tau is scored on the same test questions.
-    family=True swaps the random split for family_splits (E5)."""
+    family=True swaps the random split for family_splits (E5).
+    E6: input 'hall' is the hidden states of all the layers side by side; n_train > 0 trains on a
+    random n_train of the training questions (validation and test stay the same)."""
     rows, k, S = load_questions(run)
     y = (k <= tau).astype(float)
     H = {L: load_hidden(run, rows, L) for L in layers}
     all_inputs = [("s", "", S)] + [x for L in layers for x in (("h", L, H[L]), ("s+h", L, np.hstack([S, H[L]])))]
+    all_inputs.append(("hall", "all", np.hstack([H[L] for L in layers])))
     out, by_k = [], []
     y_main = (k <= TAU).astype(float)
     splits = family_splits(rows, y_main, seeds[0]) if family else [("", s, *stratified_split(y_main, s)) for s in seeds]
@@ -402,6 +449,9 @@ def table2(run, seeds, layers, tau, inputs=("s", "h", "s+h"), tag="", family=Fal
         meta = dict(seed=seed, tau=tau, run=os.path.basename(os.path.normpath(run)))
         if family:
             meta.update(held_out=held_out, n_test=len(te))
+        if n_train:                           # the same seed gives nested subsets: 600 is inside 1,200
+            tr = np.sort(np.random.default_rng(seed).permutation(tr)[:n_train])
+            meta.update(n_train=len(tr))
         for name, L, X in [x for x in all_inputs if x[0] in inputs]:
             X = standardise(X, tr)
             lly = {}
@@ -471,13 +521,15 @@ if __name__ == "__main__":
     ap.add_argument("--max_iter", type=int, default=MAX_ITER, help="step cap for every fit")
     ap.add_argument("--family", action="store_true", help="table2 only: leave-one-family-out split (E5)")
     ap.add_argument("--tag", default="", help="table2 only: added to the output file names")
+    ap.add_argument("--solver", default="gd", choices=["gd", "lbfgs"], help="table2 only: lbfgs = E6 refit of all three rungs")
+    ap.add_argument("--n_train", type=int, default=0, help="table2 only: train on this many of the training questions")
     a = ap.parse_args()
-    MAX_ITER = a.max_iter
+    MAX_ITER, SOLVER = a.max_iter, a.solver
     if a.command == "gradcheck":
         gradcheck()
         gradcheck_counts()
     elif a.command == "table2":
-        table2(a.run, [int(s) for s in a.seeds.split(",")], [int(s) for s in a.layers.split(",")], a.tau, a.inputs.split(","), a.tag, a.family)
+        table2(a.run, [int(s) for s in a.seeds.split(",")], [int(s) for s in a.layers.split(",")], a.tau, a.inputs.split(","), a.tag, a.family, a.n_train)
     elif a.command == "table4":
         table4(a.run, [int(s) for s in a.seeds.split(",")], int(a.layers.split(",")[-1]), a.tau)
     else:

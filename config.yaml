@@ -1,0 +1,62 @@
+# config.yaml - the experiment's settings and the list of steps loop.py runs.
+# AI-written template (Claude, Dec 4 2026); Abi owns the values. Disclose.
+#
+# settings: the instrument. Changing ANY value here makes loop.py use a new
+#           run folder (run_<hash>), so old results are never mixed with new.
+#           Claude's fixer is never allowed to edit this block.
+# steps:    run top to bottom. {name} is filled from settings/paths, plus
+#           {run} (this run's folder) and {model_name} (e.g. Qwen3-4B).
+#           Write a literal brace as {{ or }}.
+
+settings:
+  model: Qwen/Qwen3-4B
+  data_commit: d521b3b              # chengez/Tool-Cognition-Action, the commit the labels were counted from
+  data_name: math_arithmetic_union  # 4,000 arithmetic questions
+  position: -1                      # last token of the prompt
+  layers: "9,18,27"                 # set Dec 7 (Abi). HF indexing: 0 = embeddings, 1..36 = blocks
+  batch_size: 8                     # padding can shift numbers slightly, so it counts as a setting
+
+paths:                              # outside the repo, on the pod's network volume
+  runs: /workspace/runs
+  vendor: /workspace/vendor
+
+watcher:                            # Claude Code fixer, called only when a step fails
+  enabled: true
+  max_fix_attempts: 3               # per step, then stop
+  max_turns: 30                     # per attempt
+  max_budget_usd: 2.00              # per attempt
+  model: null                       # null = Claude Code's default
+
+steps:
+  - name: get_code
+    run: |
+      test -d {vendor}/tca || git clone https://github.com/chengez/Tool-Cognition-Action {vendor}/tca
+      git -C {vendor}/tca checkout {data_commit}
+      pip install -q -r {vendor}/tca/requirements.txt "transformers>=4.51,<5" pyyaml   # v5 forces hub kernels that fail (Dec 8)
+
+  - name: features              # k, family and surface features -> {run}/questions.csv
+    run: python features.py --tca {vendor}/tca --data_name {data_name} --model_name {model_name} --out {run}
+
+  # format and extract run inside {run} with relative paths: the authors' extractor
+  # builds its output folder name from the dataset's relative path.
+  - name: format
+    run: |
+      cd {run}
+      for g in necessary_called necessary_Notcalled unnecessary_called unnecessary_Notcalled; do
+        python {vendor}/tca/format_input.py --model {model} \
+          --raw_data {vendor}/tca/raw_data/{data_name}/{model_name}/$g.json \
+          --output_dir data/{data_name}
+      done
+
+  - name: extract               # -> {run}/clusters/{model_name}/{data_name}/<group>/<group>_L<layer>_K-1.pt
+    run: |
+      cd {run}
+      for g in necessary_called necessary_Notcalled unnecessary_called unnecessary_Notcalled; do
+        python {vendor}/tca/extract_hidden_states.py --model {model} \
+          --dataset data/{data_name}/formatted-$g-{model_name}.json \
+          --layers {layers} --position {position} --batch_size {batch_size} \
+          --output_dir clusters
+      done
+
+  - name: table1                # E1 baseline -> {run}/table1.csv
+    run: python models.py table1 --run {run} --layers {layers}

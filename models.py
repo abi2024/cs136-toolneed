@@ -1,0 +1,406 @@
+"""models.py - the baseline: MAP logistic regression with a Normal prior, fit by
+full-batch gradient descent, and Table 1 (E1).
+
+AI-WRITTEN IN FULL (Claude, Dec 8 2026), at Abi's request. Disclose in the report,
+and check the gradient by hand: Abi must be able to derive grad() without notes.
+
+Model, for question n with inputs x_n (standardised) and label y_n = 1[k_n <= tau]:
+    w_d ~ Normal(0, sigma2)        prior on each weight (bias b has no prior)
+    y_n ~ Bernoulli(sigmoid(w.x_n + b))
+MAP objective (what we minimise; dividing by N_train does not move the minimum):
+    L(w, b) = (1/N) * [ -sum_n log Bern(y_n | p_n) + ||w||^2 / (2 sigma2) ]
+Gradient:
+    dL/dw = (1/N) * [ X^T (p - y) + w / sigma2 ],   dL/db = (1/N) * sum_n (p_n - y_n)
+Algorithm: gradient descent, fixed step 1/Lip, where
+    Lip = (0.25 * ||X1||_2^2 + 1/sigma2) / N   (||X1||_2^2 by power iteration, +5%)   (X1 = X with a column of ones)
+bounds the curvature, so each step cannot overshoot. Stop when ||grad|| < tol
+or after max_iter steps.
+
+Usage:
+    python models.py gradcheck                       # finite-difference check of grad()
+    python models.py table1 --run <run folder>       # writes <run>/table1.csv
+Needs <run>/questions.csv (features.py). Hidden-state rows are added only if
+<run>/clusters/ exists (loop.py extract step).
+"""
+import argparse, csv, os
+import numpy as np
+
+TAU = 8                                       # y = 1[k <= TAU]; the authors' files use 8
+SIGMA2_GRID = [1e-3, 1e-2, 1e-1, 1e0, 1e1, 1e2]
+SPLIT = (0.6, 0.2, 0.2)
+MAX_ITER, TOL = 5000, 1e-6
+GROUPS = ["necessary_called", "necessary_Notcalled", "unnecessary_called", "unnecessary_Notcalled"]
+SURFACE = ["n_operands", "max_digits", "n_plus", "n_minus", "n_times", "n_mod", "has_paren"]
+
+
+# ---------- data ----------
+def load_questions(run):
+    with open(os.path.join(run, "questions.csv")) as f:
+        rows = list(csv.DictReader(f))
+    k = np.array([int(r["k"]) for r in rows])
+    S = np.array([[float(r[c]) for c in SURFACE] for r in rows])
+    return rows, k, S
+
+
+def load_hidden(run, rows, layer, model_name="Qwen3-4B", data_name="math_arithmetic_union"):
+    """Hidden states in the same row order as questions.csv. The authors' extractor
+    saves one [n_group, 2560] tensor per group file, in that file's order."""
+    import torch
+    blocks = {}
+    for g in GROUPS:
+        path = os.path.join(run, "clusters", model_name, data_name, g, f"{g}_L{layer}_K-1.pt")
+        blocks[g] = torch.load(path, map_location="cpu").float().numpy()
+    H = np.stack([blocks[r["group"]][int(r["row_in_group"])] for r in rows])
+    for g in GROUPS:                          # every saved row must be used exactly once
+        assert sum(r["group"] == g for r in rows) == len(blocks[g]), g
+    return H
+
+
+def stratified_split(y, seed):
+    """60/20/20 split of indices, stratified by y."""
+    rng = np.random.default_rng(seed)
+    parts = ([], [], [])
+    for label in (0, 1):
+        idx = rng.permutation(np.flatnonzero(y == label))
+        a = int(round(SPLIT[0] * len(idx)))
+        b = a + int(round(SPLIT[1] * len(idx)))
+        for part, chunk in zip(parts, (idx[:a], idx[a:b], idx[b:])):
+            part.extend(chunk)
+    return [np.sort(p) for p in parts]
+
+
+def standardise(X, train):
+    mu, sd = X[train].mean(0), X[train].std(0)
+    sd[sd == 0] = 1.0                         # constant columns stay 0
+    return (X - mu) / sd
+
+
+# ---------- model ----------
+def sigmoid(z):
+    return 0.5 * (1.0 + np.tanh(0.5 * z))      # numerically stable form
+
+
+def loss(w, b, X, y, sigma2):
+    z = X @ w + b
+    nll = np.sum(np.logaddexp(0.0, z) - y * z)   # -sum log Bern(y | sigmoid(z))
+    return (nll + w @ w / (2 * sigma2)) / len(y)
+
+
+def grad(w, b, X, y, sigma2):
+    r = sigmoid(X @ w + b) - y
+    return (X.T @ r + w / sigma2) / len(y), r.sum() / len(y)
+
+
+def top_eig(X1, iters=100):
+    """Largest eigenvalue of X1^T X1 (= ||X1||_2^2) by power iteration, padded 5%
+    so the step stays safe. A full SVD would take ~30 s on 2,400 x 2,568."""
+    v = np.ones(X1.shape[1]) / np.sqrt(X1.shape[1])
+    for _ in range(iters):
+        v = X1.T @ (X1 @ v)
+        lam = np.linalg.norm(v)
+        v /= lam
+    return 1.05 * lam
+
+
+def fit(X, y, sigma2):
+    """Same gradient descent on the GPU when there is one (float64, so results match
+    the NumPy path up to rounding); otherwise plain NumPy."""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return fit_gpu(X, y, sigma2, torch)
+    except ImportError:
+        pass
+    N, D = X.shape
+    X1 = np.hstack([X, np.ones((N, 1))])
+    lip = (0.25 * top_eig(X1) + 1.0 / sigma2) / N
+    w, b = np.zeros(D), 0.0
+    for it in range(MAX_ITER):
+        gw, gb = grad(w, b, X, y, sigma2)
+        if np.sqrt(gw @ gw + gb * gb) < TOL:
+            break
+        w, b = w - gw / lip, b - gb / lip
+    return w, b, it + 1
+
+
+def fit_gpu(X, y, sigma2, torch):
+    """Line-for-line the loop in fit(), with grad() written in torch."""
+    N, D = X.shape
+    X1 = np.hstack([X, np.ones((N, 1))])
+    lip = (0.25 * top_eig(X1) + 1.0 / sigma2) / N
+    Xt = torch.tensor(X, dtype=torch.float64, device="cuda")
+    yt = torch.tensor(y, dtype=torch.float64, device="cuda")
+    w = torch.zeros(D, dtype=torch.float64, device="cuda")
+    b = torch.zeros((), dtype=torch.float64, device="cuda")
+    for it in range(MAX_ITER):
+        r = torch.sigmoid(Xt @ w + b) - yt
+        gw, gb = (Xt.T @ r + w / sigma2) / N, r.sum() / N
+        if torch.sqrt(gw @ gw + gb * gb).item() < TOL:
+            break
+        w, b = w - gw / lip, b - gb / lip
+    return w.cpu().numpy(), float(b), it + 1
+
+
+def loglik_per_question(w, b, X, y):
+    z = X @ w + b
+    return -(np.logaddexp(0.0, z) - y * z)    # log Bern(y_n | p_n), one per question
+
+
+def auroc(y, score):
+    """P(score of a random positive > score of a random negative), ties count 1/2.
+    Rank formula (Mann-Whitney U), so no scikit-learn is needed."""
+    order = np.argsort(score, kind="mergesort")
+    ranks = np.empty(len(score))
+    s = score[order]
+    i = 0
+    while i < len(s):                          # average ranks over ties
+        j = i
+        while j + 1 < len(s) and s[j + 1] == s[i]:
+            j += 1
+        ranks[order[i:j + 1]] = (i + j) / 2 + 1
+        i = j + 1
+    pos = y == 1
+    n1, n0 = pos.sum(), (~pos).sum()
+    return (ranks[pos].sum() - n1 * (n1 + 1) / 2) / (n1 * n0)
+
+
+# ---------- experiment E1 ----------
+def evaluate(X, y, tr, va, te, shuffle_seed=None):
+    """Pick sigma2 on validation, report test once."""
+    X = standardise(X, tr)
+    y_tr = y[tr].copy()
+    if shuffle_seed is not None:              # control: break the x-y link in training only
+        np.random.default_rng(shuffle_seed).shuffle(y_tr)
+    best = None
+    for s2 in SIGMA2_GRID:
+        w, b, iters = fit(X[tr], y_tr, s2)
+        v = loglik_per_question(w, b, X[va], y[va]).mean()
+        if best is None or v > best[0]:
+            best = (v, s2, w, b, iters)
+    v, s2, w, b, iters = best
+    ll = loglik_per_question(w, b, X[te], y[te])
+    return dict(sigma2=s2, iters=iters, val_loglik=v, test_loglik=ll.mean(),
+                test_loglik_se=ll.std(ddof=1) / np.sqrt(len(ll)), test_auroc=auroc(y[te], X[te] @ w + b))
+
+
+def show(r):
+    keep = ("input", "layer", "likelihood", "sigma2", "phi", "iters", "test_loglik", "test_loglik_se",
+            "test_loglik_y", "test_loglik_y_se", "diff_vs_bern", "diff_se", "test_auroc")
+    print({c: (round(float(v), 4) if isinstance(v, (float, np.floating)) else v) for c, v in r.items() if c in keep}, flush=True)
+
+
+def table1(run, seeds, layers, surface_only=False):
+    rows, k, S = load_questions(run)
+    y = (k <= TAU).astype(float)
+    have_h = os.path.isdir(os.path.join(run, "clusters")) and not surface_only
+    H = {L: load_hidden(run, rows, L) for L in layers} if have_h else {}
+    out = []
+    for seed in seeds:
+        tr, va, te = stratified_split(y, seed)
+        base = dict(seed=seed, tau=TAU, n_train=len(tr), n_val=len(va), n_test=len(te), run=os.path.basename(os.path.normpath(run)))
+        p = y[tr].mean()                      # base rate: same p for every question
+        ll = y[te] * np.log(p) + (1 - y[te]) * np.log(1 - p)
+        out.append(dict(input="none", layer="", sigma2="", iters="", val_loglik=(y[va] * np.log(p) + (1 - y[va]) * np.log(1 - p)).mean(),
+                        test_loglik=ll.mean(), test_loglik_se=ll.std(ddof=1) / np.sqrt(len(ll)), test_auroc=0.5, **base))
+        out.append(dict(input="s", layer="", **evaluate(S, y, tr, va, te), **base)); show(out[-2]); show(out[-1])
+        for L, HL in H.items():
+            out.append(dict(input="h", layer=L, **evaluate(HL, y, tr, va, te), **base)); show(out[-1])
+            out.append(dict(input="s+h", layer=L, **evaluate(np.hstack([S, HL]), y, tr, va, te), **base)); show(out[-1])
+            out.append(dict(input="h_shuffled", layer=L, **evaluate(HL, y, tr, va, te, shuffle_seed=seed), **base)); show(out[-1])
+    path = os.path.join(run, "table1.csv")
+    with open(path, "w", newline="") as f:
+        wr = csv.DictWriter(f, fieldnames=list(out[1]))
+        wr.writeheader()
+        wr.writerows(out)
+    print(f"wrote {len(out)} rows to {path}" + ("" if have_h else "  (surface only: no clusters/ folder yet)"))
+
+
+def gradcheck():
+    rng = np.random.default_rng(0)
+    X, y = rng.normal(size=(50, 7)), rng.integers(0, 2, 50).astype(float)
+    w, b, s2, eps = rng.normal(size=7), 0.3, 0.5, 1e-6
+    gw, gb = grad(w, b, X, y, s2)
+    num = [(loss(w + eps * e, b, X, y, s2) - loss(w - eps * e, b, X, y, s2)) / (2 * eps) for e in np.eye(7)]
+    numb = (loss(w, b + eps, X, y, s2) - loss(w, b - eps, X, y, s2)) / (2 * eps)
+    err = max(np.max(np.abs(gw - num)), abs(gb - numb))
+    print(f"max |analytic - numeric| = {err:.2e}  ->  {'OK' if err < 1e-6 else 'FAIL'}")
+    assert err < 1e-6
+
+
+# ---------- upgrade: model the count k instead of the label y (E2) ----------
+# AI-WRITTEN (Claude, Dec 14 2026), at Abi's request. Disclose.
+#
+# mu_n = sigmoid(w.x_n + b) is the chance one of the T = 10 tool-free tries is right.
+#   Binomial:       k_n ~ Binom(T, mu_n)
+#   beta-binomial:  p_n ~ Beta(mu_n phi, (1 - mu_n) phi),  k_n ~ Binom(T, p_n)
+#                   phi > 0 is fit as rho = log phi (no prior); phi -> infinity gives the Binomial.
+# Same prior and objective shape as the baseline:
+#   L(w, b, rho) = (1/N) * [ -sum_n log p(k_n | mu_n, phi) + ||w||^2 / (2 sigma2) ]
+# Gradient, with z_n = w.x_n + b:  dL/dw = (1/N) [X^T g + w / sigma2],  dL/db = (1/N) sum_n g_n,
+# where g_n = d(-log p_n)/dz_n is given by count_grad. The label is read off afterwards:
+#   P(y_n = 1 | x_n) = P(k_n <= tau | x_n) = sum_{j <= tau} p(j | mu_n, phi).
+# Algorithm: gradient descent with backtracking (halve the step until the loss drops enough),
+# because the beta-binomial has no simple curvature bound. Torch float64, on the GPU if present.
+import torch
+from torch import lgamma, digamma
+
+T = 10                                        # tries per question: the authors' instrument
+DEV = "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def count_logpmf(k, z, rho, lik):
+    """log p(k | z, phi), elementwise. lik is 'binomial' or 'betabinomial'."""
+    logC = lgamma(T + 1.0 + 0 * k) - lgamma(k + 1) - lgamma(T - k + 1)
+    if lik == "binomial":
+        return logC + k * torch.nn.functional.logsigmoid(z) + (T - k) * torch.nn.functional.logsigmoid(-z)
+    phi = rho.exp()
+    a, c = phi * torch.sigmoid(z), phi * torch.sigmoid(-z)
+    return logC + lgamma(k + a) - lgamma(a) + lgamma(T - k + c) - lgamma(c) + lgamma(phi) - lgamma(T + phi)
+
+
+def count_grad(k, z, rho, lik):
+    """Per question: g_n = d(-log p_n)/dz_n and d(-log p_n)/drho. Derive these by hand."""
+    mu = torch.sigmoid(z)
+    if lik == "binomial":
+        return T * mu - k, 0 * z
+    phi = rho.exp()
+    a, c = phi * mu, phi * (1 - mu)
+    da = digamma(k + a) - digamma(a)          # d log p / d a
+    dc = digamma(T - k + c) - digamma(c)      # d log p / d c
+    dz = -phi * mu * (1 - mu) * (da - dc)     # chain rule: da/dz = -dc/dz = phi mu (1 - mu)
+    drho = -phi * (mu * da + (1 - mu) * dc + digamma(phi) - digamma(T + phi))
+    return dz, drho
+
+
+def count_loss(w, b, rho, X, k, sigma2, lik):
+    return (-count_logpmf(k, X @ w + b, rho, lik).sum() + w @ w / (2 * sigma2)) / len(k)
+
+
+def fit_count(X, k, sigma2, lik, rho0):
+    """Gradient descent with backtracking. Starts at w = 0, b = 0 like the baseline."""
+    X, k = (torch.tensor(a, device=DEV, dtype=torch.float64) for a in (X, k))
+    w = torch.zeros(X.shape[1], device=DEV, dtype=torch.float64)
+    b, rho = torch.zeros((), device=DEV, dtype=torch.float64), torch.tensor(rho0, device=DEV)
+    step, N = 1.0, len(k)
+    for it in range(MAX_ITER):
+        gz, gr = count_grad(k, X @ w + b, rho, lik)
+        gw, gb, gr = (X.T @ gz + w / sigma2) / N, gz.sum() / N, gr.sum() / N
+        sq = (gw @ gw + gb ** 2 + gr ** 2).item()
+        if sq ** 0.5 < TOL:
+            break
+        L, step = count_loss(w, b, rho, X, k, sigma2, lik).item(), step * 2
+        while not count_loss(w - step * gw, b - step * gb, rho - step * gr, X, k, sigma2, lik).item() <= L - step * sq / 2:
+            step /= 2                         # 'not <=' also rejects NaN
+        w, b, rho = w - step * gw, b - step * gb, rho - step * gr
+    return w, b, rho, it + 1
+
+
+def phi_start(k):
+    """Method of moments on training k: Var k = T m (1-m) (1 + (T-1)/(phi+1))."""
+    m = k.mean() / T
+    r = np.clip((k.var() / (T * m * (1 - m)) - 1) / (T - 1), 1e-3, 1 - 1e-3)
+    return float(np.log(1 / r - 1))
+
+
+def count_predict(w, b, rho, X, lik, tau):
+    """Rows of log p(k = j | x) for j = 0..T, then log P(y = 1) and log P(y = 0)."""
+    z = torch.tensor(X, device=DEV, dtype=torch.float64) @ w + b
+    J = torch.arange(T + 1, device=DEV, dtype=torch.float64)
+    LP = count_logpmf(J[None, :], z[:, None], rho, lik)
+    return [t.cpu().numpy() for t in (LP, LP[:, :tau + 1].logsumexp(1), LP[:, tau + 1:].logsumexp(1))]
+
+
+def run_rung(lik, X, k, y, tau, tr, va, te):
+    """Fit one rung for every sigma2, pick sigma2 on validation log lik of y, score test once.
+    Returns a summary dict and the per-question test log lik of y (for paired comparisons)."""
+    best = None
+    for s2 in SIGMA2_GRID:
+        if lik == "bernoulli":                # the baseline, exactly as in table1
+            w, b, iters = fit(X[tr], y[tr], s2)
+            ll = lambda idx: (loglik_per_question(w, b, X[idx], y[idx]), np.full(len(idx), np.nan), X[idx] @ w + b)
+            phi = np.nan
+        else:
+            w, b, rho, iters = fit_count(X[tr], k[tr], s2, lik, phi_start(k[tr]))
+            def ll(idx):
+                LP, need, notneed = count_predict(w, b, rho, X[idx], lik, tau)
+                return np.where(y[idx] == 1, need, notneed), LP[np.arange(len(idx)), k[idx]], need
+            phi = rho.exp().item() if lik == "betabinomial" else np.nan
+        v = ll(va)[0].mean()
+        if best is None or v > best[0]:
+            best = (v, s2, iters, phi, ll(te))
+    v, s2, iters, phi, (lly, llk, score) = best
+    se = lambda a: a.std(ddof=1) / np.sqrt(len(a))
+    return dict(likelihood=lik, sigma2=s2, phi=phi, iters=iters, val_loglik_y=v, test_loglik_y=lly.mean(),
+                test_loglik_y_se=se(lly), test_loglik_k=llk.mean(), test_loglik_k_se=se(llk),
+                test_auroc=auroc(y[te], score)), lly
+
+
+def table2(run, seeds, layers, tau):
+    """E2: Bernoulli vs Binomial vs beta-binomial on s, h and s+h. Writes table2.csv
+    (table2_tau9.csv etc. for other cuts) and table2_by_k.csv. The split is always
+    stratified by the main cut TAU, so every tau is scored on the same test questions."""
+    rows, k, S = load_questions(run)
+    y = (k <= tau).astype(float)
+    H = {L: load_hidden(run, rows, L) for L in layers}
+    inputs = [("s", "", S)] + [x for L in layers for x in (("h", L, H[L]), ("s+h", L, np.hstack([S, H[L]])))]
+    out, by_k = [], []
+    for seed in seeds:
+        tr, va, te = stratified_split((k <= TAU).astype(float), seed)
+        tag = dict(seed=seed, tau=tau, run=os.path.basename(os.path.normpath(run)))
+        for name, L, X in inputs:
+            X = standardise(X, tr)
+            lly = {}
+            for lik in ("bernoulli", "binomial", "betabinomial"):
+                r, lly[lik] = run_rung(lik, X, k, y, tau, tr, va, te)
+                d = lly[lik] - lly["bernoulli"]   # paired: same test questions
+                out.append(dict(input=name, layer=L, **r, diff_vs_bern=d.mean(),
+                                diff_se=d.std(ddof=1) / np.sqrt(len(d)), **tag)); show(out[-1])
+                for j in range(T + 1):
+                    m = k[te] == j
+                    if m.sum() > 1:
+                        by_k.append(dict(input=name, layer=L, likelihood=lik, k=j, n=int(m.sum()),
+                                         test_loglik_y=lly[lik][m].mean(), diff_vs_bern=d[m].mean(),
+                                         diff_se=d[m].std(ddof=1) / np.sqrt(m.sum()), **tag))
+    suffix = "" if tau == TAU else f"_tau{tau}"
+    for name, table in ((f"table2{suffix}.csv", out), (f"table2{suffix}_by_k.csv", by_k)):
+        with open(os.path.join(run, name), "w", newline="") as f:
+            wr = csv.DictWriter(f, fieldnames=list(table[0]))
+            wr.writeheader()
+            wr.writerows(table)
+        print(f"wrote {len(table)} rows to {os.path.join(run, name)}")
+
+
+def gradcheck_counts():
+    """Hand gradients of the count losses against torch autograd."""
+    g = torch.Generator().manual_seed(0)
+    X = torch.randn(50, 7, generator=g, dtype=torch.float64)
+    k = torch.randint(0, T + 1, (50,), generator=g).double()
+    for lik in ("binomial", "betabinomial"):
+        w = torch.randn(7, generator=g, dtype=torch.float64, requires_grad=True)
+        b, rho = torch.tensor(0.3, dtype=torch.float64, requires_grad=True), torch.tensor(1.2, dtype=torch.float64, requires_grad=True)
+        count_loss(w, b, rho, X, k, 0.5, lik).backward()
+        gz, gr = count_grad(k, (X @ w + b).detach(), rho.detach(), lik)
+        hand = [(X.T @ gz + w.detach() / 0.5) / 50, gz.sum() / 50, gr.sum() / 50]
+        auto = [w.grad, b.grad, rho.grad if lik == "betabinomial" else torch.tensor(0.0, dtype=torch.float64)]
+        err = max((h - a).abs().max().item() for h, a in zip(hand, auto))
+        total = count_logpmf(torch.arange(T + 1, dtype=torch.float64), torch.tensor(0.4, dtype=torch.float64), rho.detach(), lik).exp().sum().item()
+        print(f"{lik}: max |hand - autograd| = {err:.2e}, pmf sums to {total:.12f}  ->  {'OK' if err < 1e-9 and abs(total - 1) < 1e-9 else 'FAIL'}")
+        assert err < 1e-9 and abs(total - 1) < 1e-9
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("command", choices=["gradcheck", "table1", "table2"])
+    ap.add_argument("--run")
+    ap.add_argument("--seeds", default="0", help="comma-separated split seeds")
+    ap.add_argument("--layers", default="9,18,27")
+    ap.add_argument("--tau", type=int, default=TAU, help="table2 only: the cut used for y")
+    ap.add_argument("--surface_only", action="store_true", help="skip hidden states (fallback)")
+    a = ap.parse_args()
+    if a.command == "gradcheck":
+        gradcheck()
+        gradcheck_counts()
+    elif a.command == "table2":
+        table2(a.run, [int(s) for s in a.seeds.split(",")], [int(s) for s in a.layers.split(",")], a.tau)
+    else:
+        table1(a.run, [int(s) for s in a.seeds.split(",")], [int(s) for s in a.layers.split(",")], a.surface_only)

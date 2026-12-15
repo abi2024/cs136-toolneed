@@ -1,9 +1,5 @@
 """loop.py - runs the steps in config.yaml, in order, until every step is done.
 
-AI-written (Claude, Dec 4 2026). Disclose in the CS 136 report.
-This file is plumbing only: it computes nothing. The experiment lives in the
-step commands and in Abi's own scripts.
-
 Rules it follows:
   1. The run folder is named after a hash of `settings:`. Change a setting and
      you get a new folder, so results from two instruments never mix.

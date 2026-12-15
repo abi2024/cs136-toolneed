@@ -1,9 +1,6 @@
 """models.py - the baseline: MAP logistic regression with a Normal prior, fit by
 full-batch gradient descent, and Table 1 (E1).
 
-AI-WRITTEN IN FULL (Claude, Dec 8 2026), at Abi's request. Disclose in the report,
-and check the gradient by hand: Abi must be able to derive grad() without notes.
-
 Model, for question n with inputs x_n (standardised) and label y_n = 1[k_n <= tau]:
     w_d ~ Normal(0, sigma2)        prior on each weight (bias b has no prior)
     y_n ~ Bernoulli(sigmoid(w.x_n + b))

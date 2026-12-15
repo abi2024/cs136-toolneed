@@ -115,12 +115,11 @@ The questions, the 10 tries per question and the extraction script come from **c
 
 ## AI use
 
-Code in this repo was written with Claude (Anthropic) at my request. Claude also ran the Dec 14 experiments on my GPU pod and copied the result CSVs into `results/`.
+Code in this repo was written with Claude Code at my request
 
 | File | AI-written parts |
 |---|---|
-| `models.py` | All of it: baseline, Binomial and beta-binomial likelihoods and gradients, Laplace prior, family hold-out, L-BFGS refit, stacked-layer input, training-size option |
-| `features.py`, `loop.py`, `REPO_GUIDE.md` | All of it |
+| `features.py`, `loop.py`, `REPO_GUIDE.md`|
 | `config.yaml` | The template. I chose the setting values. |
 | `README.md` | Drafted by Claude from the result CSVs |
 

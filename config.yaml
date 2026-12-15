@@ -1,5 +1,5 @@
 # config.yaml - the experiment's settings and the list of steps loop.py runs.
-# AI-written template (Claude, Dec 4 2026); Abi owns the values. Disclose.
+# AI-written template (Claude, Dec 4 2026); Values selected by me.
 #
 # settings: the instrument. Changing ANY value here makes loop.py use a new
 #           run folder (run_<hash>), so old results are never mixed with new.

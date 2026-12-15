@@ -1,7 +1,5 @@
 """features.py - one row per question: the count k and surface features s_n.
 
-AI-written plumbing (Claude, Dec 7 2026). Disclose. Computes no model.
-
 Reads the authors' files (chengez/Tool-Cognition-Action, pinned commit):
   raw_data/<data>/<model>/{necessary,unnecessary}_{called,Notcalled}.json  -> k, T
   raw_data/<data>/math_arithmetic.json                                     -> family
